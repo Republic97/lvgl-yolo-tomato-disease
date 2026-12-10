@@ -28,8 +28,15 @@ camera_preview_t * camera_preview_create(lv_obj_t * parent,
                                          uint16_t display_height,
                                          uint16_t frame_rate);
 
-/* Start libcamera-vid capture in a background thread. */
+/* Start or restart libcamera-vid capture in a background thread. */
 int camera_preview_start(camera_preview_t * preview);
+
+/*
+ * Stop the capture thread and libcamera-vid process, but keep the LVGL image
+ * and its last complete frame.  This function must not be called from the
+ * capture thread.
+ */
+int camera_preview_stop(camera_preview_t * preview);
 
 /*
  * Copy the newest converted frame into the LVGL image buffer.

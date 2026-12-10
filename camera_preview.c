@@ -291,6 +291,34 @@ int camera_preview_start(camera_preview_t * preview)
     return 0;
 }
 
+int camera_preview_stop(camera_preview_t * preview)
+{
+    pid_t camera_pid;
+
+    if(preview == NULL) {
+        return -1;
+    }
+
+    atomic_store(&preview->running, false);
+
+    pthread_mutex_lock(&preview->lock);
+    camera_pid = preview->camera_pid;
+    pthread_mutex_unlock(&preview->lock);
+
+    if(camera_pid > 0) {
+        kill(camera_pid, SIGTERM);
+    }
+
+    if(preview->thread_started) {
+        pthread_join(preview->capture_thread, NULL);
+        preview->thread_started = false;
+    }
+
+    return camera_preview_get_state(preview) == CAMERA_PREVIEW_STATE_ERROR
+               ? -1
+               : 0;
+}
+
 bool camera_preview_refresh(camera_preview_t * preview)
 {
     bool refreshed = false;
@@ -352,25 +380,11 @@ void camera_preview_get_error(camera_preview_t * preview,
 
 void camera_preview_destroy(camera_preview_t * preview)
 {
-    pid_t camera_pid;
-
     if(preview == NULL) {
         return;
     }
 
-    atomic_store(&preview->running, false);
-
-    pthread_mutex_lock(&preview->lock);
-    camera_pid = preview->camera_pid;
-    pthread_mutex_unlock(&preview->lock);
-    if(camera_pid > 0) {
-        kill(camera_pid, SIGTERM);
-    }
-
-    if(preview->thread_started) {
-        pthread_join(preview->capture_thread, NULL);
-        preview->thread_started = false;
-    }
+    camera_preview_stop(preview);
 
     if(preview->image != NULL) {
         lv_image_cache_drop(lv_image_get_src(preview->image));

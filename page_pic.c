@@ -46,6 +46,7 @@ static lv_obj_t * create_overlay_button(lv_obj_t * parent,
 
 typedef enum {
     DISPLAY_MODE_PREVIEW,
+    DISPLAY_MODE_FROZEN,
     DISPLAY_MODE_INFERENCE_RESULT
 } display_mode_t;
 
@@ -167,7 +168,7 @@ static uint16_t page_open(void)
                                                  52, 52, LV_ALIGN_BOTTOM_LEFT, 78, -14, g_font_aw);
     lv_obj_add_event_cb(btn_down, direction_button_event_handler, LV_EVENT_ALL, (void *)&g_action_down);
 
-    /* 第一次点击显示推理结果，再次点击恢复实时预览。 */
+    /* 阶段 2：第一次点击暂停预览，再次点击恢复实时预览。 */
     lv_obj_t * inference_btn = create_overlay_button(g_preview_cont, "推理/恢复",
                                                       150, 54, LV_ALIGN_BOTTOM_RIGHT, -22, -32, g_font_cn);
     lv_obj_set_style_radius(inference_btn, 14, 0);
@@ -438,11 +439,57 @@ static void direction_button_event_handler(lv_event_t * e)
 
 static void inference_toggle_event_handler(lv_event_t * e)
 {
+    camera_preview_state_t state;
+
     LV_UNUSED(e);
 
-    /* 阶段 1 只实现实时预览；暂停和保留最后一帧将在阶段 2 实现。 */
     if(g_display_mode == DISPLAY_MODE_PREVIEW) {
-        LV_LOG_USER("inference toggle is reserved for stage 2");
+        if(g_camera_preview == NULL) {
+            return;
+        }
+
+        state = camera_preview_get_state(g_camera_preview);
+        if(state != CAMERA_PREVIEW_STATE_STREAMING) {
+            LV_LOG_WARN("camera preview is not ready to freeze");
+            return;
+        }
+
+        /*
+         * Stop the producer first, then publish its last complete converted
+         * frame once more on the LVGL thread.  The image object and display
+         * buffer remain alive, so the final frame stays visible.
+         */
+        camera_preview_stop(g_camera_preview);
+        camera_preview_refresh(g_camera_preview);
+
+        if(g_camera_refresh_timer != NULL) {
+            lv_timer_pause(g_camera_refresh_timer);
+        }
+
+        g_display_mode = DISPLAY_MODE_FROZEN;
+        LV_LOG_USER("camera preview frozen on the last complete frame");
+    }
+    else if(g_display_mode == DISPLAY_MODE_FROZEN) {
+        if(g_camera_preview == NULL) {
+            return;
+        }
+
+        if(camera_preview_start(g_camera_preview) != 0) {
+            /* Resume the timer so the LVGL thread can display the error. */
+            if(g_camera_refresh_timer != NULL) {
+                lv_timer_resume(g_camera_refresh_timer);
+            }
+            LV_LOG_ERROR("failed to restart camera preview");
+            return;
+        }
+
+        g_display_mode = DISPLAY_MODE_PREVIEW;
+
+        if(g_camera_refresh_timer != NULL) {
+            lv_timer_resume(g_camera_refresh_timer);
+        }
+
+        LV_LOG_USER("camera preview restarted");
     }
 }
 
