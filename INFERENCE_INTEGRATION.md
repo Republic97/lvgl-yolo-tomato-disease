@@ -72,4 +72,31 @@ sudo env YOLO_MODEL_PATH=/home/wuyue/onnx_test/best.onnx ./build/bin/lvgl_YOLO
 5. 临时指定不存在的模型路径，确认推理失败时有终端错误，且能够点击恢复。
 6. “性能测试”保持禁用，平均时间仍为 `-- ms`。
 
-本地 PC 未配置 Linux/ARM64 编译工具链和运行库，尚未完成目标平台编译与摄像头、触摸屏实测；以上项目需在树莓派验证。
+本地 PC 未配置 Linux/ARM64 编译工具链和运行库。用户已在树莓派完成阶段三首次编译、链接，但首次启动在首页图片解码阶段遇到下述段错误；单次推理与完整页面功能尚待验证。
+
+## 首页图片解码段错误：修复尝试
+
+GDB 调用栈为 `page_main → lv_image_set_src → decoder_info → ffmpeg_get_image_header → ffmpeg_open_codec_context`。可以确认崩溃位于首页文件图片的 FFmpeg 解码路径，尚未进入模型加载或推理。
+
+待验证的原因包括：安装 OpenCV 时相关 FFmpeg 开发包和运行库发生变化、编译/链接时混用了不同 FFmpeg 安装，或增量构建复用了旧头文件编译的对象。原 Makefile 只有裸 `-lav*` 链接选项，没有通过 pkg-config 统一选择头文件和库，也没有自动跟踪头文件依赖。另一项可见风险是解码器直接解引用 `streams[index]->codecpar`，未检查流索引、流指针及参数指针。
+
+这些是修复方向，尚不能作为已经确认的根因。FFmpeg 官方对相同主版本的向后 ABI 兼容作出保证，单纯的同主版本安全更新通常不足以解释该问题，见 [FFmpeg API/ABI 兼容规则](https://ffmpeg.org/developer.html#Library-public-interfaces)。
+
+本次修改：
+
+- 用 pkg-config 统一 FFmpeg 头文件和链接参数，预先检查开发包是否存在。
+- 所有对象依赖 Makefile 和 lv_conf.h，首次应用本修复会自动重编译，避免继续复用旧对象。编译器生成并读取 `.d` 文件，后续包含系统头文件在内的依赖变化会触发重编译。
+- 启动时打印 libavformat/libavcodec/libavutil/libswscale 的编译头文件版本和实际加载版本。若主版本不一致，拒绝注册 FFmpeg 解码器并记录错误，避免继续按错误布局访问结构体。这是保护措施，需进一步统一安装路径才能恢复该解码器。
+- 在读取流参数前检查空参数、流索引和空指针；解码器初始化失败时释放已分配的上下文。这些检查不能识别任意损坏的非空指针。
+- 默认保留基本调试行号，并给 lv_ffmpeg.c 保留完整调试信息，便于继续定位。
+
+同步本修复后，在树莓派根目录重新执行：
+
+```bash
+make -j2 ORT_ROOT=/home/wuyue/opt/onnxruntime-linux-aarch64-1.19.2
+sudo ./build/bin/lvgl_YOLO
+```
+
+本次 Makefile 改动会触发对象重编译，无需先删除 build；模型文件保留。如果启动失败，把新输出中的 FFmpeg 版本信息一起提供。若仍发生段错误，使用 GDB 的 `run` 和 `bt full` 获取带行号和局部变量的调用栈。
+
+本修复已在 PC 做源码静态检查，尚未在树莓派重新编译、运行验证。

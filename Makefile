@@ -18,12 +18,19 @@ WARNINGS		:= -Wall -Wshadow -Wundef -Wmissing-prototypes -Wno-discarded-qualifie
 					-Wsizeof-pointer-memaccess -Wno-format-nonliteral -Wno-cast-qual -Wunreachable-code -Wno-switch-default -Wreturn-type -Wmultichar -Wformat-security \
 					-Wno-ignored-qualifiers -Wno-error=pedantic -Wno-sign-compare -Wno-error=missing-prototypes -Wdouble-promotion -Wclobbered -Wdeprecated -Wempty-body \
 					-Wshift-negative-value -Wstack-usage=2048 -Wno-unused-value -std=gnu99
-CFLAGS 			?= -O0 -g0 -I$(LVGL_DIR)/ $(WARNINGS)
+CFLAGS 			?= -O0 -g1 -I$(LVGL_DIR)/ $(WARNINGS)
+
+# Resolve FFmpeg headers and libraries from the same pkg-config installation.
+# Bare -lav* flags can otherwise select a different installation from the headers.
+FFMPEG_PACKAGES  := libavformat libavcodec libavutil libswscale
+FFMPEG_CFLAGS    := $(shell pkg-config --cflags $(FFMPEG_PACKAGES) 2>/dev/null)
+FFMPEG_LIBS      := $(shell pkg-config --libs $(FFMPEG_PACKAGES) 2>/dev/null)
+CPPFLAGS        += $(FFMPEG_CFLAGS)
 
 # Raspberry Pi ARM64 ONNX Runtime SDK; override on the make command line.
 ORT_ROOT        ?= /home/wuyue/opt/onnxruntime-linux-aarch64-1.19.2
 OPENCV_CFLAGS   := $(shell pkg-config --cflags opencv4 2>/dev/null)
-CXXFLAGS        += -O3 -std=c++17 -Wall -Wextra -pthread -I$(LVGL_DIR)/ -I$(ORT_ROOT)/include $(OPENCV_CFLAGS)
+CXXFLAGS        += -O3 -g1 -std=c++17 -Wall -Wextra -pthread -I$(LVGL_DIR)/ -I$(ORT_ROOT)/include $(OPENCV_CFLAGS)
 
 #CFLAGS += -I$(LVGL_DIR)/mqtt/kawaii-mqtt/common/log \
 #          -I$(LVGL_DIR)/mqtt/kawaii-mqtt/common \
@@ -36,8 +43,8 @@ CXXFLAGS        += -O3 -std=c++17 -Wall -Wextra -pthread -I$(LVGL_DIR)/ -I$(ORT_
 #          -I$(LVGL_DIR)/mqtt/kawaii-mqtt/network/mbedtls/include/mbedtls \
 #          -I$(LVGL_DIR)/mqtt/include
 
-LDFLAGS 		?= -lm -lstdc++ -lavformat -lavcodec -lavutil -lswscale -lz -lpthread
-LDFLAGS 		+= -lpigpio -lrt
+LDFLAGS 		?= -lm -lstdc++ -lz -lpthread
+LDFLAGS 		+= $(FFMPEG_LIBS) -lpigpio -lrt
 LDFLAGS         += -L$(ORT_ROOT)/lib -Wl,-rpath,$(ORT_ROOT)/lib -lonnxruntime \
                    -lopencv_dnn -lopencv_imgproc -lopencv_core
 BIN 			= lvgl_YOLO
@@ -148,6 +155,7 @@ all: default
 
 inference-deps:
 	@pkg-config --exists opencv4 || { echo "OpenCV development files missing: install libopencv-dev and pkg-config"; exit 1; }
+	@pkg-config --exists $(FFMPEG_PACKAGES) || { echo "FFmpeg development files missing: install libavformat-dev libavcodec-dev libavutil-dev libswscale-dev"; exit 1; }
 	@test -f "$(ORT_ROOT)/include/onnxruntime_cxx_api.h" || { echo "ORT header missing; set ORT_ROOT to the extracted ARM64 SDK"; exit 1; }
 	@test -f "$(ORT_ROOT)/lib/libonnxruntime.so" || { echo "ORT shared library missing under $(ORT_ROOT)/lib"; exit 1; }
 
@@ -156,19 +164,25 @@ $(BUILD_OBJ_DIR)/page_pic.o: page_pic.h camera_preview.h yolo_inference.h
 $(BUILD_OBJ_DIR)/camera_preview.o: camera_preview.h
 $(BUILD_OBJ_DIR)/main.o: page_pic.h
 
+# This also rebuilds old objects created before dependency files were enabled.
+$(TARGET): Makefile lv_conf.h
+
+# Keep local variables/line numbers available at the observed crash site.
+$(filter %/lv_ffmpeg.o,$(TARGET)): CFLAGS += -g3 -fno-omit-frame-pointer
+
 $(BUILD_OBJ_DIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
-	@$(CXX)  $(CXXFLAGS) -c $< -o $@
+	@$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MD -MP -c $< -o $@
 	@echo "CXX $<"
 
 $(BUILD_OBJ_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	@$(CC)  $(CFLAGS) -c $< -o $@
+	@$(CC) $(CPPFLAGS) $(CFLAGS) -MD -MP -c $< -o $@
 	@echo "CC $<"
 
 $(BUILD_OBJ_DIR)/%.o: %.S
 	@mkdir -p $(dir $@)
-	@$(CC)  $(CFLAGS) -c $< -o $@
+	@$(CC) $(CPPFLAGS) $(CFLAGS) -MD -MP -c $< -o $@
 	@echo "CC $<"
 
 
@@ -185,3 +199,6 @@ install:
 
 uninstall:
 	$(RM) -r $(addprefix $(DESTDIR)$(bindir)/,$(BIN))
+
+# Include system headers too, so FFmpeg SDK updates invalidate affected objects.
+-include $(TARGET:.o=.d)
