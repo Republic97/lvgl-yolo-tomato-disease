@@ -11,6 +11,10 @@
 #include "page_pic.h"
 #include "camera_preview.h"
 #include "servo_control.h"
+#include "yolo_inference.h"
+
+#include <stdio.h>
+#include <stdlib.h>
 
 #if 1
 
@@ -19,6 +23,9 @@ static uint16_t page_close(void);
 static void page_close_event_handler(lv_event_t * e);
 static void direction_button_event_handler(lv_event_t * e);
 static void inference_toggle_event_handler(lv_event_t * e);
+static void update_result_labels(const yolo_inference_result_t * result);
+static void poll_inference_result(void);
+static void set_inference_busy(bool busy);
 static void init_visual_resources(void);
 static void camera_refresh_timer_cb(lv_timer_t * timer);
 static void servo_move_timer_cb(lv_timer_t * timer);
@@ -43,14 +50,21 @@ static lv_obj_t * create_overlay_button(lv_obj_t * parent,
 #define CAMERA_DISPLAY_HEIGHT 384
 #define CAMERA_FRAME_RATE 30
 #define CAMERA_REFRESH_TIME 33
+#define SNAPSHOT_BUFFER_SIZE ((size_t)CAMERA_CAPTURE_WIDTH * CAMERA_CAPTURE_HEIGHT * 3U / 2U)
+#define RESULT_BUFFER_SIZE ((size_t)CAMERA_DISPLAY_WIDTH * CAMERA_DISPLAY_HEIGHT * 2U)
 
 typedef enum {
     DISPLAY_MODE_PREVIEW,
     DISPLAY_MODE_FROZEN,
+    DISPLAY_MODE_INFERENCING,
     DISPLAY_MODE_INFERENCE_RESULT
 } display_mode_t;
 
 static lv_obj_t * g_result_summary_label;
+static lv_obj_t * g_inference_time_label;
+static lv_obj_t * g_average_time_label;
+static lv_obj_t * g_inference_button;
+static lv_obj_t * g_direction_buttons[4];
 static lv_obj_t * g_preview_cont;
 static lv_obj_t * g_preview_label;
 static camera_preview_t * g_camera_preview;
@@ -58,9 +72,13 @@ static lv_timer_t * g_camera_refresh_timer;
 static camera_preview_state_t g_camera_state = CAMERA_PREVIEW_STATE_IDLE;
 static lv_font_t * g_font_aw;
 static lv_font_t * g_font_cn;
+static lv_font_t * g_font_cn_small;
 static lv_style_t g_back_style;
 static bool g_visual_resources_ready;
 static display_mode_t g_display_mode;
+static yolo_inference_t * g_inference;
+static uint8_t * g_snapshot_buffer;
+static uint8_t * g_result_buffer;
 
 /*************************************************************************************/
 
@@ -106,6 +124,8 @@ lv_ui_page_data_t lv_my_ui_page_pic_t = {
 
 static uint16_t page_open(void)
 {
+    const char * model_path;
+    char inference_error[256];
     lv_obj_t * page_cont = lv_obj_create(lv_screen_active());
     lv_obj_set_size(page_cont, lv_pct(100), lv_pct(100));
     lv_obj_set_style_pad_all(page_cont, 0, 0);
@@ -150,6 +170,7 @@ static uint16_t page_open(void)
     lv_label_set_text(g_preview_label, "正在连接摄像头...");
     lv_obj_align(g_preview_label, LV_ALIGN_CENTER, 0, -55);
     g_display_mode = DISPLAY_MODE_PREVIEW;
+    g_camera_state = CAMERA_PREVIEW_STATE_IDLE;
 
     /* 四个半透明方向按钮。 */
     lv_obj_t * btn_up = create_overlay_button(g_preview_cont, LV_SYMBOL_UP,
@@ -167,17 +188,29 @@ static uint16_t page_open(void)
     lv_obj_t * btn_down = create_overlay_button(g_preview_cont, LV_SYMBOL_DOWN,
                                                  52, 52, LV_ALIGN_BOTTOM_LEFT, 78, -14, g_font_aw);
     lv_obj_add_event_cb(btn_down, direction_button_event_handler, LV_EVENT_ALL, (void *)&g_action_down);
+    g_direction_buttons[0] = btn_up;
+    g_direction_buttons[1] = btn_left;
+    g_direction_buttons[2] = btn_right;
+    g_direction_buttons[3] = btn_down;
 
-    /* 阶段 2：第一次点击暂停预览，再次点击恢复实时预览。 */
-    lv_obj_t * inference_btn = create_overlay_button(g_preview_cont, "推理/恢复",
-                                                      150, 54, LV_ALIGN_BOTTOM_RIGHT, -22, -32, g_font_cn);
-    lv_obj_set_style_radius(inference_btn, 14, 0);
-    lv_obj_add_event_cb(inference_btn, inference_toggle_event_handler, LV_EVENT_CLICKED, NULL);
+    /* 推理按钮上移，下面为后续性能测试预留入口。 */
+    g_inference_button = create_overlay_button(g_preview_cont, "推理/恢复",
+                                                150, 50, LV_ALIGN_BOTTOM_RIGHT, -22, -84, g_font_cn);
+    lv_obj_set_style_radius(g_inference_button, 14, 0);
+    lv_obj_add_event_cb(g_inference_button, inference_toggle_event_handler, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t * performance_btn = create_overlay_button(g_preview_cont, "性能测试",
+                                                        150, 50, LV_ALIGN_BOTTOM_RIGHT, -22, -22, g_font_cn);
+    lv_obj_set_style_radius(performance_btn, 14, 0);
+    /* 指标和测试流程尚未确定，本轮只提供明确的禁用占位入口。 */
+    lv_obj_add_state(performance_btn, LV_STATE_DISABLED);
+    lv_obj_set_style_opa(performance_btn, LV_OPA_60, LV_STATE_DISABLED);
 
     /* 右侧推理结果区：显示各类别数量和单次推理耗时。 */
     lv_obj_t * result_cont = lv_obj_create(content_cont);
     lv_obj_set_size(result_cont, RESULT_PANEL_WIDTH, DISPLAY_PANEL_HEIGHT);
     lv_obj_align(result_cont, LV_ALIGN_TOP_RIGHT, -12, 12);
+    lv_obj_set_style_pad_all(result_cont, 0, 0);
     lv_obj_set_style_bg_color(result_cont, lv_color_hex(0x202830), 0);
     lv_obj_set_style_bg_opa(result_cont, LV_OPA_COVER, 0);
     lv_obj_set_style_border_color(result_cont, lv_color_hex(0x6B7280), 0);
@@ -190,22 +223,30 @@ static uint16_t page_open(void)
     lv_obj_set_style_text_font(result_title, g_font_cn, 0);
     lv_obj_set_style_text_color(result_title, lv_color_hex(0xF9FAFB), 0);
     lv_label_set_text(result_title, "推理结果");
-    lv_obj_align(result_title, LV_ALIGN_TOP_MID, 0, 24);
+    lv_obj_align(result_title, LV_ALIGN_TOP_MID, 0, 34);
 
     g_result_summary_label = lv_label_create(result_cont);
     lv_obj_set_width(g_result_summary_label, 200);
     lv_obj_set_style_text_font(g_result_summary_label, g_font_cn, 0);
     lv_obj_set_style_text_color(g_result_summary_label, lv_color_hex(0xD1D5DB), 0);
     lv_obj_set_style_text_align(g_result_summary_label, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_set_style_text_line_space(g_result_summary_label, 8, 0);
-    lv_label_set_text(g_result_summary_label,
-                      "早疫病：0\n"
-                      "健康：0\n"
-                      "晚疫病：0\n"
-                      "潜叶虫损伤：0\n"
-                      "叶霉病：0\n\n"
-                      "推理时间：-- ms");
-    lv_obj_align(g_result_summary_label, LV_ALIGN_TOP_LEFT, 22, 82);
+    lv_obj_set_style_text_line_space(g_result_summary_label, 12, 0);
+    lv_obj_align(g_result_summary_label, LV_ALIGN_TOP_LEFT, 22, 98);
+
+    g_inference_time_label = lv_label_create(result_cont);
+    lv_obj_set_size(g_inference_time_label, 214, 30);
+    lv_label_set_long_mode(g_inference_time_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_font(g_inference_time_label, g_font_cn, 0);
+    lv_obj_set_style_text_color(g_inference_time_label, lv_color_hex(0xD1D5DB), 0);
+    lv_obj_align(g_inference_time_label, LV_ALIGN_TOP_LEFT, 16, 300);
+
+    g_average_time_label = lv_label_create(result_cont);
+    lv_obj_set_size(g_average_time_label, 214, 30);
+    lv_label_set_long_mode(g_average_time_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_font(g_average_time_label, g_font_cn_small, 0);
+    lv_obj_set_style_text_color(g_average_time_label, lv_color_hex(0xD1D5DB), 0);
+    lv_obj_align(g_average_time_label, LV_ALIGN_TOP_LEFT, 16, 350);
+    update_result_labels(NULL);
 
     /* 独立底栏，返回按钮不占用上方内容区。 */
     lv_obj_t * bottom_bar = lv_obj_create(page_cont);
@@ -232,6 +273,27 @@ static uint16_t page_open(void)
                                      SERVO_STEP_TIME,
                                      NULL);
 	lv_timer_pause(g_servo_move_timer);
+
+    g_snapshot_buffer = malloc(SNAPSHOT_BUFFER_SIZE);
+    g_result_buffer = malloc(RESULT_BUFFER_SIZE);
+    model_path = getenv("YOLO_MODEL_PATH");
+    if(model_path == NULL || model_path[0] == '\0') {
+        model_path = "models/best.onnx";
+    }
+    if(g_camera_preview != NULL && g_snapshot_buffer != NULL && g_result_buffer != NULL) {
+        g_inference = yolo_inference_create(model_path,
+                                             CAMERA_DISPLAY_WIDTH,
+                                             CAMERA_DISPLAY_HEIGHT,
+                                             inference_error,
+                                             sizeof(inference_error));
+        if(g_inference == NULL) {
+            LV_LOG_ERROR("inference initialization: %s", inference_error);
+        }
+    }
+    if(g_inference == NULL) {
+        lv_obj_add_state(g_inference_button, LV_STATE_DISABLED);
+        LV_LOG_ERROR("single inference unavailable: worker or frame buffer initialization failed");
+    }
 
     if(g_camera_preview != NULL) {
         camera_preview_start(g_camera_preview);
@@ -261,6 +323,14 @@ static void init_visual_resources(void)
         LV_FREETYPE_FONT_RENDER_MODE_BITMAP,
         20,
         LV_FREETYPE_FONT_STYLE_NORMAL);
+
+    g_font_cn_small = lv_freetype_font_create("A:/home/wuyue/Desktop/lvgl_v9_demo/apple_black.ttf",
+        LV_FREETYPE_FONT_RENDER_MODE_BITMAP,
+        18,
+        LV_FREETYPE_FONT_STYLE_NORMAL);
+    if(g_font_cn_small == NULL) {
+        g_font_cn_small = g_font_cn;
+    }
 
     lv_style_init(&g_back_style);
     lv_style_set_text_font(&g_back_style, g_font_aw);
@@ -304,6 +374,14 @@ static void camera_refresh_timer_cb(lv_timer_t * timer)
     LV_UNUSED(timer);
 
     if(g_camera_preview == NULL || g_preview_label == NULL) {
+        return;
+    }
+
+    if(g_display_mode == DISPLAY_MODE_INFERENCING) {
+        poll_inference_result();
+        return;
+    }
+    if(g_display_mode != DISPLAY_MODE_PREVIEW) {
         return;
     }
 
@@ -422,7 +500,8 @@ static void direction_button_event_handler(lv_event_t * e)
     lv_event_code_t code = lv_event_get_code(e);
     const servo_move_t * action = lv_event_get_user_data(e);
 
-    if(action == NULL || g_servo_move_timer == NULL) {
+    if(action == NULL || g_servo_move_timer == NULL ||
+       g_display_mode == DISPLAY_MODE_INFERENCING) {
         return;
     }
 
@@ -437,6 +516,83 @@ static void direction_button_event_handler(lv_event_t * e)
     }
 }
 
+static void update_result_labels(const yolo_inference_result_t * result)
+{
+    char text[256];
+    const uint32_t empty_counts[YOLO_CLASS_COUNT] = {0};
+    const uint32_t * counts = result != NULL ? result->class_counts : empty_counts;
+
+    snprintf(text, sizeof(text),
+             "早疫病：%u\n健康：%u\n晚疫病：%u\n潜叶虫损伤：%u\n叶霉病：%u",
+             (unsigned)counts[0], (unsigned)counts[1], (unsigned)counts[2],
+             (unsigned)counts[3], (unsigned)counts[4]);
+    lv_label_set_text(g_result_summary_label, text);
+
+    if(result != NULL) {
+        snprintf(text, sizeof(text), "推理时间：%.1f ms", result->inference_ms);
+        lv_label_set_text(g_inference_time_label, text);
+    }
+    else {
+        lv_label_set_text(g_inference_time_label, "推理时间：-- ms");
+    }
+    lv_label_set_text(g_average_time_label, "平均推理时间：-- ms");
+}
+
+static void set_inference_busy(bool busy)
+{
+    unsigned i;
+
+    g_servo_move = SERVO_MOVE_NONE;
+    if(g_servo_move_timer != NULL) lv_timer_pause(g_servo_move_timer);
+
+    if(g_inference_button != NULL) {
+        if(busy) lv_obj_add_state(g_inference_button, LV_STATE_DISABLED);
+        else lv_obj_remove_state(g_inference_button, LV_STATE_DISABLED);
+        lv_label_set_text(lv_obj_get_child(g_inference_button, 0),
+                          busy ? "推理中..." : "推理/恢复");
+    }
+    for(i = 0; i < 4; ++i) {
+        if(g_direction_buttons[i] == NULL) continue;
+        if(busy) lv_obj_add_state(g_direction_buttons[i], LV_STATE_DISABLED);
+        else lv_obj_remove_state(g_direction_buttons[i], LV_STATE_DISABLED);
+    }
+}
+
+static void poll_inference_result(void)
+{
+    const yolo_inference_state_t state = yolo_inference_get_state(g_inference);
+
+    if(state == YOLO_INFERENCE_RESULT_READY) {
+        yolo_inference_result_t result;
+        if(yolo_inference_take_result(g_inference, &result,
+                                      g_result_buffer, RESULT_BUFFER_SIZE) &&
+           camera_preview_show_rgb565(g_camera_preview,
+                                       g_result_buffer, RESULT_BUFFER_SIZE)) {
+            update_result_labels(&result);
+            lv_obj_add_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
+            g_display_mode = DISPLAY_MODE_INFERENCE_RESULT;
+            set_inference_busy(false);
+            LV_LOG_USER("single inference completed: %.1f ms", result.inference_ms);
+            return;
+        }
+        LV_LOG_ERROR("cannot display inference result");
+    }
+    else if(state == YOLO_INFERENCE_ERROR) {
+        char error[256];
+        yolo_inference_get_error(g_inference, error, sizeof(error));
+        LV_LOG_ERROR("single inference: %s", error);
+    }
+    else {
+        return;
+    }
+
+    g_display_mode = DISPLAY_MODE_FROZEN;
+    update_result_labels(NULL);
+    lv_label_set_text(g_preview_label, "推理失败\n请查看终端错误，点击恢复");
+    lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
+    set_inference_busy(false);
+}
+
 static void inference_toggle_event_handler(lv_event_t * e)
 {
     camera_preview_state_t state;
@@ -444,46 +600,64 @@ static void inference_toggle_event_handler(lv_event_t * e)
     LV_UNUSED(e);
 
     if(g_display_mode == DISPLAY_MODE_PREVIEW) {
-        if(g_camera_preview == NULL) {
+        if(g_camera_preview == NULL || g_inference == NULL ||
+           g_snapshot_buffer == NULL || g_result_buffer == NULL) {
             return;
         }
 
         state = camera_preview_get_state(g_camera_preview);
         if(state != CAMERA_PREVIEW_STATE_STREAMING) {
-            LV_LOG_WARN("camera preview is not ready to freeze");
+            LV_LOG_WARN("camera preview is not ready for inference");
             return;
         }
 
-        /*
-         * Stop the producer first, then publish its last complete converted
-         * frame once more on the LVGL thread.  The image object and display
-         * buffer remain alive, so the final frame stays visible.
-         */
+        /* The raw snapshot and the frozen preview belong to the same complete
+         * captured frame. Inference never reads the smaller RGB565 preview. */
+        set_inference_busy(true);
         camera_preview_stop(g_camera_preview);
         camera_preview_refresh(g_camera_preview);
+        g_display_mode = DISPLAY_MODE_FROZEN;
+        update_result_labels(NULL);
 
-        if(g_camera_refresh_timer != NULL) {
-            lv_timer_pause(g_camera_refresh_timer);
+        if(!camera_preview_copy_yuv420(g_camera_preview,
+                                       g_snapshot_buffer, SNAPSHOT_BUFFER_SIZE) ||
+           !yolo_inference_submit_yuv420(g_inference, g_snapshot_buffer,
+                                         CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT,
+                                         SNAPSHOT_BUFFER_SIZE)) {
+            char error[256];
+            yolo_inference_get_error(g_inference, error, sizeof(error));
+            LV_LOG_ERROR("cannot submit captured frame: %s", error);
+            lv_label_set_text(g_preview_label, "图像提交失败\n请点击恢复后重试");
+            lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
+            set_inference_busy(false);
+            return;
         }
 
-        g_display_mode = DISPLAY_MODE_FROZEN;
-        LV_LOG_USER("camera preview frozen on the last complete frame");
+        g_display_mode = DISPLAY_MODE_INFERENCING;
+        lv_label_set_text(g_inference_time_label, "推理时间：计算中");
+        lv_label_set_text(g_preview_label, "正在推理...");
+        lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
+        /* Keep this LVGL timer running: it now polls the background worker. */
+        LV_LOG_USER("submitted last 640x480 YUV420 frame for single inference");
     }
-    else if(g_display_mode == DISPLAY_MODE_FROZEN) {
+    else if(g_display_mode == DISPLAY_MODE_FROZEN ||
+            g_display_mode == DISPLAY_MODE_INFERENCE_RESULT) {
         if(g_camera_preview == NULL) {
             return;
         }
 
         if(camera_preview_start(g_camera_preview) != 0) {
-            /* Resume the timer so the LVGL thread can display the error. */
-            if(g_camera_refresh_timer != NULL) {
-                lv_timer_resume(g_camera_refresh_timer);
-            }
+            lv_label_set_text(g_preview_label, "摄像头恢复失败\n请点击重试");
+            lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
             LV_LOG_ERROR("failed to restart camera preview");
             return;
         }
 
         g_display_mode = DISPLAY_MODE_PREVIEW;
+        g_camera_state = CAMERA_PREVIEW_STATE_IDLE;
+        update_result_labels(NULL);
+        lv_label_set_text(g_preview_label, "正在连接摄像头...");
+        lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
 
         if(g_camera_refresh_timer != NULL) {
             lv_timer_resume(g_camera_refresh_timer);
@@ -493,10 +667,10 @@ static void inference_toggle_event_handler(lv_event_t * e)
     }
 }
 
-static uint16_t page_close(void)
+void page_pic_shutdown(void)
 {
-   lv_obj_t * page_cont = lv_my_ui_page_pic_t.page_cont;
-   lv_my_ui_page_pic_t.page_cont = NULL;
+   unsigned i;
+
    g_display_mode = DISPLAY_MODE_PREVIEW;
    g_servo_move = SERVO_MOVE_NONE;
    g_camera_state = CAMERA_PREVIEW_STATE_IDLE;
@@ -504,6 +678,9 @@ static uint16_t page_close(void)
     lv_timer_delete(g_camera_refresh_timer);
     g_camera_refresh_timer = NULL;
    }
+   /* No worker ever touches LVGL. Join it before releasing frame buffers. */
+   yolo_inference_destroy(g_inference);
+   g_inference = NULL;
    if(g_camera_preview != NULL) {
     camera_preview_destroy(g_camera_preview);
     g_camera_preview = NULL;
@@ -512,10 +689,25 @@ static uint16_t page_close(void)
     lv_timer_delete(g_servo_move_timer);
     g_servo_move_timer = NULL;
    }
+   free(g_snapshot_buffer);
+   free(g_result_buffer);
+   g_snapshot_buffer = NULL;
+   g_result_buffer = NULL;
    g_result_summary_label = NULL;
+   g_inference_time_label = NULL;
+   g_average_time_label = NULL;
+   g_inference_button = NULL;
+   for(i = 0; i < 4; ++i) g_direction_buttons[i] = NULL;
    g_preview_cont = NULL;
    g_preview_label = NULL;
-   lv_obj_delete(page_cont);
+}
+
+static uint16_t page_close(void)
+{
+   lv_obj_t * page_cont = lv_my_ui_page_pic_t.page_cont;
+   lv_my_ui_page_pic_t.page_cont = NULL;
+   page_pic_shutdown();
+   if(page_cont != NULL) lv_obj_delete(page_cont);
    my_ui_main_go_back_handle();
    return 0;
 }

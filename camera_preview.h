@@ -44,6 +44,18 @@ int camera_preview_stop(camera_preview_t * preview);
  */
 bool camera_preview_refresh(camera_preview_t * preview);
 
+/* Copy the last complete capture-resolution YUV420 frame. Stop capture first
+ * when a snapshot must match the frozen preview exactly. */
+bool camera_preview_copy_yuv420(camera_preview_t * preview,
+                                uint8_t * buffer,
+                                size_t buffer_size);
+
+/* Display an inference image, already scaled and packed as RGB565LE.
+ * Call only from the LVGL thread while capture is stopped. */
+bool camera_preview_show_rgb565(camera_preview_t * preview,
+                                const uint8_t * buffer,
+                                size_t buffer_size);
+
 camera_preview_state_t camera_preview_get_state(camera_preview_t * preview);
 
 void camera_preview_get_error(camera_preview_t * preview,

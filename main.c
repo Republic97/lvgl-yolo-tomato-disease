@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "ui_main.h"
+#include "page_pic.h"
 //#include "mqtt.h"
 #include "serial_init.h"
 #include "servo_control.h"
@@ -152,6 +153,7 @@ int main(void)
 
     // close(fd_serial);
 
+    page_pic_shutdown();
     lv_deinit();//释放 LVGL 资源
 
 	servo_control_deinit();

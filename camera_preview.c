@@ -28,7 +28,9 @@ struct camera_preview {
 
     uint8_t * display_buffer;
     uint8_t * latest_buffer;
+    uint8_t * latest_yuv_buffer;
     size_t rgb_buffer_size;
+    size_t yuv_buffer_size;
     uint16_t capture_width;
     uint16_t capture_height;
     uint16_t display_width;
@@ -215,8 +217,13 @@ camera_preview_t * camera_preview_create(lv_obj_t * parent,
         (size_t)display_width * display_height * sizeof(uint16_t);
     preview->display_buffer = calloc(1, preview->rgb_buffer_size);
     preview->latest_buffer = malloc(preview->rgb_buffer_size);
+    preview->yuv_buffer_size =
+        (size_t)capture_width * capture_height * 3U / 2U;
+    preview->latest_yuv_buffer = malloc(preview->yuv_buffer_size);
 
-    if(preview->display_buffer == NULL || preview->latest_buffer == NULL) {
+    if(preview->display_buffer == NULL || preview->latest_buffer == NULL ||
+       preview->latest_yuv_buffer == NULL) {
+        free(preview->latest_yuv_buffer);
         free(preview->latest_buffer);
         free(preview->display_buffer);
         free(preview);
@@ -224,6 +231,7 @@ camera_preview_t * camera_preview_create(lv_obj_t * parent,
     }
 
     if(pthread_mutex_init(&preview->lock, NULL) != 0) {
+        free(preview->latest_yuv_buffer);
         free(preview->latest_buffer);
         free(preview->display_buffer);
         free(preview);
@@ -244,6 +252,7 @@ camera_preview_t * camera_preview_create(lv_obj_t * parent,
     preview->image = lv_image_create(parent);
     if(preview->image == NULL) {
         pthread_mutex_destroy(&preview->lock);
+        free(preview->latest_yuv_buffer);
         free(preview->latest_buffer);
         free(preview->display_buffer);
         free(preview);
@@ -268,6 +277,8 @@ int camera_preview_start(camera_preview_t * preview)
     pthread_mutex_lock(&preview->lock);
     preview->error_message[0] = '\0';
     preview->state = CAMERA_PREVIEW_STATE_CONNECTING;
+    /* Republish the undecorated frame when resuming from a detection image. */
+    preview->displayed_sequence = 0;
     pthread_mutex_unlock(&preview->lock);
 
     atomic_store(&preview->running, true);
@@ -345,6 +356,42 @@ bool camera_preview_refresh(camera_preview_t * preview)
     return refreshed;
 }
 
+bool camera_preview_copy_yuv420(camera_preview_t * preview,
+                                uint8_t * buffer,
+                                size_t buffer_size)
+{
+    bool copied = false;
+
+    if(preview == NULL || buffer == NULL ||
+       buffer_size < preview->yuv_buffer_size) {
+        return false;
+    }
+
+    pthread_mutex_lock(&preview->lock);
+    if(preview->latest_sequence != 0) {
+        memcpy(buffer, preview->latest_yuv_buffer, preview->yuv_buffer_size);
+        copied = true;
+    }
+    pthread_mutex_unlock(&preview->lock);
+    return copied;
+}
+
+bool camera_preview_show_rgb565(camera_preview_t * preview,
+                                const uint8_t * buffer,
+                                size_t buffer_size)
+{
+    if(preview == NULL || preview->image == NULL || buffer == NULL ||
+       buffer_size != preview->rgb_buffer_size ||
+       atomic_load(&preview->running)) {
+        return false;
+    }
+
+    memcpy(preview->display_buffer, buffer, buffer_size);
+    lv_image_cache_drop(lv_image_get_src(preview->image));
+    lv_obj_invalidate(preview->image);
+    return true;
+}
+
 camera_preview_state_t camera_preview_get_state(camera_preview_t * preview)
 {
     camera_preview_state_t state;
@@ -393,6 +440,7 @@ void camera_preview_destroy(camera_preview_t * preview)
     }
 
     pthread_mutex_destroy(&preview->lock);
+    free(preview->latest_yuv_buffer);
     free(preview->latest_buffer);
     free(preview->display_buffer);
     free(preview);
@@ -503,6 +551,8 @@ static void * camera_capture_thread(void * arg)
         }
 
         pthread_mutex_lock(&preview->lock);
+        /* Publish raw and display buffers as one coherent frame. */
+        memcpy(preview->latest_yuv_buffer, yuv_frame, yuv_buffer_size);
         memcpy(preview->latest_buffer,
                converted_frame,
                preview->rgb_buffer_size);

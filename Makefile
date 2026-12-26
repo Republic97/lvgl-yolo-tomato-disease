@@ -20,6 +20,11 @@ WARNINGS		:= -Wall -Wshadow -Wundef -Wmissing-prototypes -Wno-discarded-qualifie
 					-Wshift-negative-value -Wstack-usage=2048 -Wno-unused-value -std=gnu99
 CFLAGS 			?= -O0 -g0 -I$(LVGL_DIR)/ $(WARNINGS)
 
+# Raspberry Pi ARM64 ONNX Runtime SDK; override on the make command line.
+ORT_ROOT        ?= /home/wuyue/opt/onnxruntime-linux-aarch64-1.19.2
+OPENCV_CFLAGS   := $(shell pkg-config --cflags opencv4 2>/dev/null)
+CXXFLAGS        += -O3 -std=c++17 -Wall -Wextra -pthread -I$(LVGL_DIR)/ -I$(ORT_ROOT)/include $(OPENCV_CFLAGS)
+
 #CFLAGS += -I$(LVGL_DIR)/mqtt/kawaii-mqtt/common/log \
 #          -I$(LVGL_DIR)/mqtt/kawaii-mqtt/common \
 #          -I$(LVGL_DIR)/mqtt/kawaii-mqtt/platform/linux \
@@ -33,6 +38,8 @@ CFLAGS 			?= -O0 -g0 -I$(LVGL_DIR)/ $(WARNINGS)
 
 LDFLAGS 		?= -lm -lstdc++ -lavformat -lavcodec -lavutil -lswscale -lz -lpthread
 LDFLAGS 		+= -lpigpio -lrt
+LDFLAGS         += -L$(ORT_ROOT)/lib -Wl,-rpath,$(ORT_ROOT)/lib -lonnxruntime \
+                   -lopencv_dnn -lopencv_imgproc -lopencv_core
 BIN 			= lvgl_YOLO
 BUILD_DIR 		= ./build
 BUILD_OBJ_DIR 	= $(BUILD_DIR)/obj
@@ -63,6 +70,7 @@ CSRCS 			+=$(LVGL_DIR)/camera_preview.c
 #CSRCS 			+=$(LVGL_DIR)/mqtt.c 
 CSRCS 			+=$(LVGL_DIR)/serial_init.c 
 CSRCS 			+=$(LVGL_DIR)/servo_control.c 
+CXXSRCS         +=$(LVGL_DIR)/yolo_inference.cpp
 
 # FreeType custom configuration header file
  CFLAGS += -DFT2_BUILD_LIBRARY
@@ -136,6 +144,18 @@ TARGET 			= $(addprefix $(BUILD_OBJ_DIR)/, $(patsubst ./%, %, $(OBJS)))
 
 all: default
 
+.PHONY: all default clean install uninstall inference-deps
+
+inference-deps:
+	@pkg-config --exists opencv4 || { echo "OpenCV development files missing: install libopencv-dev and pkg-config"; exit 1; }
+	@test -f "$(ORT_ROOT)/include/onnxruntime_cxx_api.h" || { echo "ORT header missing; set ORT_ROOT to the extracted ARM64 SDK"; exit 1; }
+	@test -f "$(ORT_ROOT)/lib/libonnxruntime.so" || { echo "ORT shared library missing under $(ORT_ROOT)/lib"; exit 1; }
+
+$(BUILD_OBJ_DIR)/yolo_inference.o: yolo_inference.h | inference-deps
+$(BUILD_OBJ_DIR)/page_pic.o: page_pic.h camera_preview.h yolo_inference.h
+$(BUILD_OBJ_DIR)/camera_preview.o: camera_preview.h
+$(BUILD_OBJ_DIR)/main.o: page_pic.h
+
 $(BUILD_OBJ_DIR)/%.o: %.cpp
 	@mkdir -p $(dir $@)
 	@$(CXX)  $(CXXFLAGS) -c $< -o $@
@@ -152,9 +172,9 @@ $(BUILD_OBJ_DIR)/%.o: %.S
 	@echo "CC $<"
 
 
-default: $(TARGET)
+default: $(TARGET) | inference-deps
 	@mkdir -p $(dir $(BUILD_BIN_DIR)/)
-	$(CC) -o $(BUILD_BIN_DIR)/$(BIN) $(TARGET) $(LDFLAGS)
+	$(CXX) -o $(BUILD_BIN_DIR)/$(BIN) $(TARGET) $(LDFLAGS)
 
 clean: 
 	rm -rf $(BUILD_DIR)
