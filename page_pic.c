@@ -231,7 +231,6 @@ static uint16_t page_open(void)
     lv_obj_set_style_text_color(g_result_summary_label, lv_color_hex(0xD1D5DB), 0);
     lv_obj_set_style_text_align(g_result_summary_label, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_style_text_line_space(g_result_summary_label, 12, 0);
-    lv_obj_align(g_result_summary_label, LV_ALIGN_TOP_LEFT, 22, 82);
 
     g_inference_time_label = lv_label_create(result_cont);
     lv_obj_set_size(g_inference_time_label, 214, 30);
@@ -247,6 +246,14 @@ static uint16_t page_open(void)
     lv_obj_set_style_text_color(g_average_time_label, lv_color_hex(0xD1D5DB), 0);
     lv_obj_align(g_average_time_label, LV_ALIGN_TOP_LEFT, 16, 350);
     update_result_labels(NULL);
+
+    /* 按实际文字高度平分标题与单次耗时之间的剩余空间。 */
+    lv_obj_update_layout(result_cont);
+    const int32_t summary_top = lv_obj_get_y2(result_title);
+    const int32_t summary_bottom = lv_obj_get_y(g_inference_time_label);
+    const int32_t summary_height = lv_obj_get_height(g_result_summary_label);
+    const int32_t summary_gap = LV_MAX(0, (summary_bottom - summary_top - summary_height) / 2);
+    lv_obj_align(g_result_summary_label, LV_ALIGN_TOP_LEFT, 22, summary_top + summary_gap);
 
     /* 独立底栏，返回按钮不占用上方内容区。 */
     lv_obj_t * bottom_bar = lv_obj_create(page_cont);
