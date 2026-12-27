@@ -11,7 +11,6 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
-#include <libavutil/avutil.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/samplefmt.h>
 #include <libavutil/timestamp.h>
@@ -83,7 +82,6 @@ static int ffmpeg_update_next_frame(struct ffmpeg_context_s * ffmpeg_ctx);
 static int ffmpeg_output_video_frame(struct ffmpeg_context_s * ffmpeg_ctx);
 static bool ffmpeg_pix_fmt_has_alpha(enum AVPixelFormat pix_fmt);
 static bool ffmpeg_pix_fmt_is_yuv(enum AVPixelFormat pix_fmt);
-static bool ffmpeg_libraries_compatible(bool report_versions);
 
 static void lv_ffmpeg_player_constructor(const lv_obj_class_t * class_p, lv_obj_t * obj);
 static void lv_ffmpeg_player_destructor(const lv_obj_class_t * class_p, lv_obj_t * obj);
@@ -110,11 +108,6 @@ const lv_obj_class_t lv_ffmpeg_player_class = {
 
 void lv_ffmpeg_init(void)
 {
-    if(!ffmpeg_libraries_compatible(true)) {
-        LV_LOG_ERROR("FFmpeg decoder disabled: incompatible headers/runtime; check library paths and rebuild");
-        return;
-    }
-
     lv_image_decoder_t * dec = lv_image_decoder_create();
     lv_image_decoder_set_info_cb(dec, decoder_info);
     lv_image_decoder_set_open_cb(dec, decoder_open);
@@ -505,40 +498,6 @@ static int ffmpeg_decode_packet(AVCodecContext * dec, const AVPacket * pkt,
     return 0;
 }
 
-static bool ffmpeg_libraries_compatible(bool report_versions)
-{
-    const struct {
-        const char * name;
-        unsigned headers;
-        unsigned runtime;
-    } versions[] = {
-        {"libavformat", LIBAVFORMAT_VERSION_INT, avformat_version()},
-        {"libavcodec", LIBAVCODEC_VERSION_INT, avcodec_version()},
-        {"libavutil", LIBAVUTIL_VERSION_INT, avutil_version()},
-        {"libswscale", LIBSWSCALE_VERSION_INT, swscale_version()}
-    };
-    bool compatible = true;
-
-    for(size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); ++i) {
-        const unsigned headers = versions[i].headers;
-        const unsigned runtime = versions[i].runtime;
-        if(report_versions) {
-            LV_LOG_USER("FFmpeg %s: headers=%u.%u.%u runtime=%u.%u.%u",
-                        versions[i].name,
-                        headers >> 16, (headers >> 8) & 255U, headers & 255U,
-                        runtime >> 16, (runtime >> 8) & 255U, runtime & 255U);
-        }
-        if((headers >> 16) != (runtime >> 16)) {
-            LV_LOG_ERROR("FFmpeg ABI mismatch: %s headers=%u.%u.%u runtime=%u.%u.%u",
-                         versions[i].name,
-                         headers >> 16, (headers >> 8) & 255U, headers & 255U,
-                         runtime >> 16, (runtime >> 8) & 255U, runtime & 255U);
-            compatible = false;
-        }
-    }
-    return compatible;
-}
-
 static int ffmpeg_open_codec_context(int * stream_idx,
                                      AVCodecContext ** dec_ctx, AVFormatContext * fmt_ctx,
                                      enum AVMediaType type)
@@ -547,15 +506,7 @@ static int ffmpeg_open_codec_context(int * stream_idx,
     int stream_index;
     AVStream * st;
     const AVCodec * dec = NULL;
-
-    if(stream_idx == NULL || dec_ctx == NULL || fmt_ctx == NULL) {
-        LV_LOG_ERROR("Invalid FFmpeg codec context arguments");
-        return AVERROR(EINVAL);
-    }
-    *stream_idx = -1;
-    *dec_ctx = NULL;
-
-    if(!ffmpeg_libraries_compatible(false)) return AVERROR(EINVAL);
+    AVDictionary * opts = NULL;
 
     ret = av_find_best_stream(fmt_ctx, type, -1, -1, NULL, 0);
     if(ret < 0) {
@@ -565,16 +516,7 @@ static int ffmpeg_open_codec_context(int * stream_idx,
     }
     else {
         stream_index = ret;
-        if(fmt_ctx->streams == NULL || (unsigned)stream_index >= fmt_ctx->nb_streams) {
-            LV_LOG_ERROR("FFmpeg returned an invalid stream index: %d", stream_index);
-            return AVERROR_INVALIDDATA;
-        }
         st = fmt_ctx->streams[stream_index];
-        if(st == NULL || st->codecpar == NULL) {
-            LV_LOG_ERROR("FFmpeg stream %d has no codec parameters; check headers/runtime and input file",
-                         stream_index);
-            return AVERROR_INVALIDDATA;
-        }
 
         /* find decoder for the stream */
         dec = avcodec_find_decoder(st->codecpar->codec_id);
@@ -597,15 +539,13 @@ static int ffmpeg_open_codec_context(int * stream_idx,
             LV_LOG_ERROR(
                 "Failed to copy %s codec parameters to decoder context",
                 av_get_media_type_string(type));
-            avcodec_free_context(dec_ctx);
             return ret;
         }
 
         /* Init the decoders */
-        if((ret = avcodec_open2(*dec_ctx, dec, NULL)) < 0) {
+        if((ret = avcodec_open2(*dec_ctx, dec, &opts)) < 0) {
             LV_LOG_ERROR("Failed to open %s codec",
                          av_get_media_type_string(type));
-            avcodec_free_context(dec_ctx);
             return ret;
         }
 
@@ -623,10 +563,6 @@ static int ffmpeg_get_image_header(const char * filepath,
     AVFormatContext * fmt_ctx = NULL;
     AVCodecContext * video_dec_ctx = NULL;
     int video_stream_idx;
-
-    if(filepath == NULL || header == NULL || !ffmpeg_libraries_compatible(false)) {
-        return -1;
-    }
 
     /* open input file, and allocate format context */
     if(avformat_open_input(&fmt_ctx, filepath, NULL, NULL) < 0) {
@@ -719,7 +655,6 @@ struct ffmpeg_context_s * ffmpeg_open_file(const char * path)
         LV_LOG_ERROR("file path is empty");
         return NULL;
     }
-    if(!ffmpeg_libraries_compatible(false)) return NULL;
 
     struct ffmpeg_context_s * ffmpeg_ctx = calloc(1, sizeof(struct ffmpeg_context_s));
 

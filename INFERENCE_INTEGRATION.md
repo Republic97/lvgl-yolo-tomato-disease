@@ -49,7 +49,7 @@ libcamera-vid：640×480 YUV420P，已旋转 180°
 ```bash
 mkdir -p models
 cp /home/wuyue/onnx_test/best.onnx models/best.onnx
-make -j2 ORT_ROOT=/home/wuyue/opt/onnxruntime-linux-aarch64-1.19.2
+make -j4 ORT_ROOT=/home/wuyue/opt/onnxruntime-linux-aarch64-1.19.2
 sudo ./build/bin/lvgl_YOLO
 ```
 
@@ -72,9 +72,9 @@ sudo env YOLO_MODEL_PATH=/home/wuyue/onnx_test/best.onnx ./build/bin/lvgl_YOLO
 5. 临时指定不存在的模型路径，确认推理失败时有终端错误，且能够点击恢复。
 6. “性能测试”保持禁用，平均时间仍为 `-- ms`。
 
-本地 PC 未配置 Linux/ARM64 编译工具链和运行库。用户已在树莓派完成阶段三首次编译、链接，但首次启动在首页图片解码阶段遇到下述段错误；单次推理与完整页面功能尚待验证。
+本地 PC 未配置 Linux/ARM64 编译工具链和运行库。2026-12-27，用户已在树莓派对照验证：修复后的 Makefile 配合原版 lv_ffmpeg.c，首页、摄像头预览、单次推理、检测框、右侧数量与耗时更新、恢复后再次推理均正常。
 
-## 首页图片解码段错误：修复尝试
+## 首页图片解码段错误：修复尝试与对照验证
 
 GDB 调用栈为 `page_main → lv_image_set_src → decoder_info → ffmpeg_get_image_header → ffmpeg_open_codec_context`。可以确认崩溃位于首页文件图片的 FFmpeg 解码路径，尚未进入模型加载或推理。
 
@@ -82,21 +82,28 @@ GDB 调用栈为 `page_main → lv_image_set_src → decoder_info → ffmpeg_get
 
 这些是修复方向，尚不能作为已经确认的根因。FFmpeg 官方对相同主版本的向后 ABI 兼容作出保证，单纯的同主版本安全更新通常不足以解释该问题，见 [FFmpeg API/ABI 兼容规则](https://ffmpeg.org/developer.html#Library-public-interfaces)。
 
-本次修改：
+当前保留的构建修复：
 
 - 用 pkg-config 统一 FFmpeg 头文件和链接参数，预先检查开发包是否存在。
 - 所有对象依赖 Makefile 和 lv_conf.h，首次应用本修复会自动重编译，避免继续复用旧对象。编译器生成并读取 `.d` 文件，后续包含系统头文件在内的依赖变化会触发重编译。
-- 启动时打印 libavformat/libavcodec/libavutil/libswscale 的编译头文件版本和实际加载版本。若主版本不一致，拒绝注册 FFmpeg 解码器并记录错误，避免继续按错误布局访问结构体。这是保护措施，需进一步统一安装路径才能恢复该解码器。
-- 在读取流参数前检查空参数、流索引和空指针；解码器初始化失败时释放已分配的上下文。这些检查不能识别任意损坏的非空指针。
 - 默认保留基本调试行号，并给 lv_ffmpeg.c 保留完整调试信息，便于继续定位。
 
-同步本修复后，在树莓派根目录重新执行：
+上一轮修复曾在 lv_ffmpeg.c 中增加版本诊断、参数检查与失败清理。2026-12-27 的对照测试只把该文件恢复到提交 2514946 中的版本，保留修复后的 Makefile，使用独立目录编译：
 
 ```bash
-make -j2 ORT_ROOT=/home/wuyue/opt/onnxruntime-linux-aarch64-1.19.2
+make -j4 BUILD_DIR=./build/ffmpeg_original ORT_ROOT=/home/wuyue/opt/onnxruntime-linux-aarch64-1.19.2
+sudo ./build/ffmpeg_original/bin/lvgl_YOLO
+```
+
+上述功能全部正常，说明在当前环境下不需要这些解码器源码改动。PC 本地已据此恢复原版 lv_ffmpeg.c，仅保留构建修复。此结果尚不能区分究竟是库路径对齐还是旧对象重新编译解决了最初的故障，不能据此断言 LVGL 解码器自身存在缺陷。
+
+正式同步后，在树莓派项目根目录执行：
+
+```bash
+make -j4 ORT_ROOT=/home/wuyue/opt/onnxruntime-linux-aarch64-1.19.2
 sudo ./build/bin/lvgl_YOLO
 ```
 
-本次 Makefile 改动会触发对象重编译，无需先删除 build；模型文件保留。如果启动失败，把新输出中的 FFmpeg 版本信息一起提供。若仍发生段错误，使用 GDB 的 `run` 和 `bt full` 获取带行号和局部变量的调用栈。
+原版解码器不再打印上一轮添加的 FFmpeg 版本信息。若仍发生段错误，使用 GDB 的 `run` 和 `bt full` 获取带行号和局部变量的调用栈。
 
-本修复已在 PC 做源码静态检查，尚未在树莓派重新编译、运行验证。
+补充观察：特定角度下，模型可能对衣服、手套等相似外观物体误检。用户决定暂时保留当前模型与阈值，作为已知局限记录；未对误检率进行量化评估。
