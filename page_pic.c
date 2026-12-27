@@ -231,7 +231,7 @@ static uint16_t page_open(void)
     lv_obj_set_style_text_color(g_result_summary_label, lv_color_hex(0xD1D5DB), 0);
     lv_obj_set_style_text_align(g_result_summary_label, LV_TEXT_ALIGN_LEFT, 0);
     lv_obj_set_style_text_line_space(g_result_summary_label, 12, 0);
-    lv_obj_align(g_result_summary_label, LV_ALIGN_TOP_LEFT, 22, 74);
+    lv_obj_align(g_result_summary_label, LV_ALIGN_TOP_LEFT, 22, 82);
 
     g_inference_time_label = lv_label_create(result_cont);
     lv_obj_set_size(g_inference_time_label, 214, 30);
