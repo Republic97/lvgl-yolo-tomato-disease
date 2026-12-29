@@ -362,7 +362,8 @@ static void result_separator(lv_obj_t * parent, int y)
 {
     lv_obj_t * line = lv_obj_create(parent);
     lv_obj_remove_style_all(line);
-    lv_obj_set_size(line, RESULT_PANEL_WIDTH - 32, 1);
+    /* 扣除左右 2 像素边框，分隔线两端各留 16 像素。 */
+    lv_obj_set_size(line, RESULT_PANEL_WIDTH - 2 * 2 - 2 * 16, 1);
     lv_obj_set_style_bg_color(line, lv_color_hex(0x8394AB), 0);
     lv_obj_set_style_bg_opa(line, LV_OPA_50, 0);
     lv_obj_align(line, LV_ALIGN_TOP_LEFT, 16, y);
@@ -377,10 +378,10 @@ static void create_result_panel(lv_obj_t * parent)
     lv_obj_set_size(panel, RESULT_PANEL_WIDTH, DISPLAY_PANEL_HEIGHT);
     lv_obj_align(panel, LV_ALIGN_TOP_RIGHT, -12, 12);
     lv_obj_set_style_pad_all(panel, 0, 0);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(0x202830), 0);
-    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(panel, 0, 0);
-    lv_obj_set_style_radius(panel, 14, 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(0x6B7280), 0);
+    lv_obj_set_style_border_width(panel, 2, 0);
+    lv_obj_set_style_radius(panel, 12, 0);
     lv_obj_set_style_shadow_width(panel, 0, 0);
     lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
 
