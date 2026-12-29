@@ -78,6 +78,7 @@ CSRCS 			+=$(LVGL_DIR)/camera_preview.c
 CSRCS 			+=$(LVGL_DIR)/serial_init.c 
 CSRCS 			+=$(LVGL_DIR)/servo_control.c 
 CXXSRCS         +=$(LVGL_DIR)/yolo_inference.cpp
+CXXSRCS         +=$(LVGL_DIR)/performance_report.cpp
 
 # FreeType custom configuration header file
  CFLAGS += -DFT2_BUILD_LIBRARY
@@ -151,7 +152,7 @@ TARGET 			= $(addprefix $(BUILD_OBJ_DIR)/, $(patsubst ./%, %, $(OBJS)))
 
 all: default
 
-.PHONY: all default clean install uninstall inference-deps
+.PHONY: all default clean install uninstall inference-deps test-performance
 
 inference-deps:
 	@pkg-config --exists opencv4 || { echo "OpenCV development files missing: install libopencv-dev and pkg-config"; exit 1; }
@@ -159,7 +160,8 @@ inference-deps:
 	@test -f "$(ORT_ROOT)/include/onnxruntime_cxx_api.h" || { echo "ORT header missing; set ORT_ROOT to the extracted ARM64 SDK"; exit 1; }
 	@test -f "$(ORT_ROOT)/lib/libonnxruntime.so" || { echo "ORT shared library missing under $(ORT_ROOT)/lib"; exit 1; }
 
-$(BUILD_OBJ_DIR)/yolo_inference.o: yolo_inference.h | inference-deps
+$(BUILD_OBJ_DIR)/yolo_inference.o: yolo_inference.h performance_report.h | inference-deps
+$(BUILD_OBJ_DIR)/performance_report.o: performance_report.h
 $(BUILD_OBJ_DIR)/page_pic.o: page_pic.h camera_preview.h yolo_inference.h
 $(BUILD_OBJ_DIR)/camera_preview.o: camera_preview.h
 $(BUILD_OBJ_DIR)/main.o: page_pic.h
@@ -199,6 +201,14 @@ install:
 
 uninstall:
 	$(RM) -r $(addprefix $(DESTDIR)$(bindir)/,$(BIN))
+
+# Statistics/CSV regression tests; no camera, LVGL or ONNX model required.
+test-performance: $(BUILD_DIR)/tests/performance_report_test
+	@$(BUILD_DIR)/tests/performance_report_test
+
+$(BUILD_DIR)/tests/performance_report_test: tests/performance_report_test.cpp performance_report.cpp performance_report.h
+	@mkdir -p $(dir $@)
+	$(CXX) -O2 -g -std=c++17 -Wall -Wextra -I. tests/performance_report_test.cpp performance_report.cpp -o $@
 
 # Include system headers too, so FFmpeg SDK updates invalidate affected objects.
 -include $(TARGET:.o=.d)

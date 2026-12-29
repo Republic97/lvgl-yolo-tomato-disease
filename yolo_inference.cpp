@@ -1,7 +1,9 @@
 #include "yolo_inference.h"
+#include "performance_report.h"
 
 #include <onnxruntime_cxx_api.h>
 #include <opencv2/core.hpp>
+#include <opencv2/core/version.hpp>
 #include <opencv2/dnn.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -45,6 +47,8 @@ struct Job {
     std::vector<uint8_t> yuv;
     int width = 0;
     int height = 0;
+    bool benchmark = false;
+    std::string report_directory;
 };
 
 struct Detection {
@@ -57,7 +61,14 @@ struct Detection {
 struct CompletedResult {
     yolo_inference_result_t info{};
     std::vector<uint8_t> pixels;
+    performance::Timing timing;
 };
+
+using Clock = std::chrono::steady_clock;
+double elapsed_ms(Clock::time_point begin, Clock::time_point end)
+{
+    return std::chrono::duration<double, std::milli>(end - begin).count();
+}
 
 void copy_error(char * destination, size_t size, const char * message)
 {
@@ -193,6 +204,8 @@ struct yolo_inference {
     bool pending = false;
     Job job;
     CompletedResult completed;
+    yolo_benchmark_result_t benchmark_completed{};
+    yolo_benchmark_progress_t progress{YOLO_BENCHMARK_LOADING, 0, 0};
     yolo_inference_state_t state = YOLO_INFERENCE_IDLE;
     std::string error;
 
@@ -250,6 +263,9 @@ struct yolo_inference {
     {
         load_model();
         if(stopping.load()) throw std::runtime_error("Inference cancelled");
+        /* Shared single/benchmark timing scope. Loading and queue wait are
+         * outside; every round repeats preprocessing, inference and drawing. */
+        const auto detection_begin = Clock::now();
         cv::Mat image = yuv_to_bgr(request);
         const float scale = std::min(static_cast<float>(kInputSize) / image.cols,
                                      static_cast<float>(kInputSize) / image.rows);
@@ -265,15 +281,16 @@ struct yolo_inference {
                            cv::Scalar(114, 114, 114));
         cv::Mat blob = cv::dnn::blobFromImage(padded, 1.0 / 255.0,
             cv::Size(kInputSize, kInputSize), cv::Scalar(), true, false, CV_32F);
+        const auto preprocess_end = Clock::now();
         const std::array<int64_t, 4> shape{1, 3, kInputSize, kInputSize};
         auto input = Ort::Value::CreateTensor<float>(memory, blob.ptr<float>(),
             blob.total(), shape.data(), shape.size());
         const char * inputs[]{input_name.c_str()};
         const char * outputs[]{output_name.c_str()};
         if(stopping.load()) throw std::runtime_error("Inference cancelled");
-        const auto begin = std::chrono::steady_clock::now();
+        const auto begin = Clock::now();
         auto values = session.Run(run_options, inputs, &input, 1, outputs, 1);
-        const auto end = std::chrono::steady_clock::now();
+        const auto end = Clock::now();
 
         if(values.empty() || !values[0].IsTensor()) {
             throw std::runtime_error("Expected a tensor output");
@@ -287,9 +304,8 @@ struct yolo_inference {
         }
         const auto detections = decode_and_nms(values[0].GetTensorData<float>(),
                                                 dimensions[2]);
+        const auto postprocess_end = Clock::now();
         CompletedResult result;
-        result.info.inference_ms =
-            std::chrono::duration<double, std::milli>(end - begin).count();
         /* Same back-to-front label order as the verified standalone renderer. */
         for(auto it = detections.rbegin(); it != detections.rend(); ++it) {
             const auto & detection = *it;
@@ -325,7 +341,87 @@ struct yolo_inference {
                 result.pixels[offset + 1] = static_cast<uint8_t>(pixel >> 8);
             }
         }
+        const auto detection_end = Clock::now();
+        result.timing = {elapsed_ms(detection_begin, preprocess_end),
+                         elapsed_ms(preprocess_end, begin), elapsed_ms(begin, end),
+                         elapsed_ms(end, postprocess_end),
+                         elapsed_ms(postprocess_end, detection_end),
+                         elapsed_ms(detection_begin, detection_end)};
+        result.info.detection_ms = result.timing.detection_ms;
         return result;
+    }
+
+    void benchmark_progress(yolo_benchmark_phase_t phase, uint32_t done, uint32_t total)
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        progress = {phase, done, total};
+    }
+
+    yolo_benchmark_result_t benchmark(const Job & request)
+    {
+        performance::CsvReport report(request.report_directory, {
+            {"model_path", model_path},
+            {"onnxruntime_version", OrtGetApiBase()->GetVersionString()},
+            {"opencv_version", CV_VERSION}, {"execution_provider", "CPU"},
+            {"opencv_num_threads", std::to_string(cv::getNumThreads())},
+            {"intra_op_num_threads", "4"}, {"inter_op_num_threads", "1"},
+            {"capture_width", std::to_string(request.width)},
+            {"capture_height", std::to_string(request.height)},
+            {"input_shape", "1x3x640x640"}, {"input_type", "FP32"},
+            {"display_width", std::to_string(display_width)},
+            {"display_height", std::to_string(display_height)},
+            {"confidence_threshold", "0.25"}, {"iou_threshold", "0.7"},
+            {"warmup_requested", std::to_string(YOLO_BENCHMARK_WARMUP_ROUNDS)},
+            {"measurement_requested", std::to_string(YOLO_BENCHMARK_TEST_ROUNDS)},
+            {"frame_policy", "same frozen YUV420P frame; full pipeline repeated"},
+            {"clock", "std::chrono::steady_clock"},
+            {"inference_scope", "synchronous Ort::Session::Run only"},
+            {"detection_scope", "YUV conversion through finished annotated RGB565 image"},
+            {"excluded", "model loading; acquisition; queue; GUI refresh; CSV I/O"},
+            {"p95_method", "nearest rank: sorted[ceil(0.95*N)-1]"},
+            {"p50_method", "median; average middle pair for even N"}
+        });
+        std::vector<performance::Timing> measured;
+        measured.reserve(YOLO_BENCHMARK_TEST_ROUNDS);
+        unsigned warmed = 0;
+        std::fprintf(stdout, "YOLO: benchmark CSV %s\n", report.path().c_str());
+        try {
+            if(report.path().size() >= YOLO_REPORT_PATH_SIZE) {
+                throw std::runtime_error("CSV path is too long");
+            }
+            benchmark_progress(YOLO_BENCHMARK_LOADING, 0, 0);
+            load_model();
+            for(unsigned i = 0; i < YOLO_BENCHMARK_WARMUP_ROUNDS; ++i) {
+                benchmark_progress(YOLO_BENCHMARK_WARMUP, i, YOLO_BENCHMARK_WARMUP_ROUNDS);
+                auto result = infer(request);
+                report.sample("warmup", i + 1, result.timing);
+                ++warmed;
+                benchmark_progress(YOLO_BENCHMARK_WARMUP, warmed, YOLO_BENCHMARK_WARMUP_ROUNDS);
+            }
+            for(unsigned i = 0; i < YOLO_BENCHMARK_TEST_ROUNDS; ++i) {
+                benchmark_progress(YOLO_BENCHMARK_MEASURING, i, YOLO_BENCHMARK_TEST_ROUNDS);
+                auto result = infer(request);
+                report.sample("measurement", i + 1, result.timing);
+                measured.push_back(result.timing);
+                benchmark_progress(YOLO_BENCHMARK_MEASURING, i + 1, YOLO_BENCHMARK_TEST_ROUNDS);
+            }
+            if(stopping.load()) throw std::runtime_error("Benchmark cancelled");
+            benchmark_progress(YOLO_BENCHMARK_SAVING, YOLO_BENCHMARK_TEST_ROUNDS,
+                                YOLO_BENCHMARK_TEST_ROUNDS);
+            const auto summary = performance::summarize(measured);
+            report.finish("complete", warmed, measured);
+            yolo_benchmark_result_t result{};
+            result.mean_inference_ms = summary.mean_inference_ms;
+            copy_error(result.csv_path, sizeof(result.csv_path), report.path().c_str());
+            return result;
+        }
+        catch(...) {
+            try { report.finish(stopping.load() ? "cancelled" : "error", warmed, measured); }
+            catch(const std::exception & e) {
+                std::fprintf(stderr, "YOLO: cannot finalize partial CSV: %s\n", e.what());
+            }
+            throw;
+        }
     }
 
     void work()
@@ -340,11 +436,20 @@ struct yolo_inference {
                 pending = false;
             }
             try {
-                auto result = infer(request);
-                std::lock_guard<std::mutex> guard(mutex);
-                if(stopping.load()) return;
-                completed = std::move(result);
-                state = YOLO_INFERENCE_RESULT_READY;
+                if(request.benchmark) {
+                    auto result = benchmark(request);
+                    std::lock_guard<std::mutex> guard(mutex);
+                    if(stopping.load()) return;
+                    benchmark_completed = result;
+                    state = YOLO_INFERENCE_BENCHMARK_READY;
+                }
+                else {
+                    auto result = infer(request);
+                    std::lock_guard<std::mutex> guard(mutex);
+                    if(stopping.load()) return;
+                    completed = std::move(result);
+                    state = YOLO_INFERENCE_RESULT_READY;
+                }
             }
             catch(const std::exception & exception) {
                 std::lock_guard<std::mutex> guard(mutex);
@@ -381,9 +486,9 @@ extern "C" yolo_inference_t * yolo_inference_create(
     return nullptr;
 }
 
-extern "C" bool yolo_inference_submit_yuv420(
+static bool submit_frame(
     yolo_inference_t * inference, const uint8_t * data, uint16_t width,
-    uint16_t height, size_t data_size)
+    uint16_t height, size_t data_size, bool benchmark, const char * report_directory)
 {
     if(inference == nullptr || data == nullptr || width == 0 || height == 0 ||
        (width & 1U) != 0 || (height & 1U) != 0 ||
@@ -391,14 +496,19 @@ extern "C" bool yolo_inference_submit_yuv420(
     try {
         std::lock_guard<std::mutex> guard(inference->mutex);
         if(inference->stopping.load() || inference->state == YOLO_INFERENCE_BUSY ||
-           inference->state == YOLO_INFERENCE_RESULT_READY) return false;
+           inference->state == YOLO_INFERENCE_RESULT_READY ||
+           inference->state == YOLO_INFERENCE_BENCHMARK_READY) return false;
         Job request;
         request.yuv.assign(data, data + data_size);
         request.width = width;
         request.height = height;
+        request.benchmark = benchmark;
+        request.report_directory = report_directory != nullptr && report_directory[0] != '\0'
+                                     ? report_directory : "reports/performance";
         inference->job = std::move(request);
         inference->error.clear();
         inference->state = YOLO_INFERENCE_BUSY;
+        inference->progress = {YOLO_BENCHMARK_LOADING, 0, 0};
         inference->pending = true;
         inference->condition.notify_one();
         return true;
@@ -410,6 +520,40 @@ extern "C" bool yolo_inference_submit_yuv420(
         return false;
     }
     catch(...) { return false; }
+}
+
+extern "C" bool yolo_inference_submit_yuv420(
+    yolo_inference_t * inference, const uint8_t * data, uint16_t width,
+    uint16_t height, size_t data_size)
+{
+    return submit_frame(inference, data, width, height, data_size, false, nullptr);
+}
+
+extern "C" bool yolo_inference_submit_benchmark_yuv420(
+    yolo_inference_t * inference, const uint8_t * data, uint16_t width,
+    uint16_t height, size_t data_size, const char * report_directory)
+{
+    return submit_frame(inference, data, width, height, data_size, true, report_directory);
+}
+
+extern "C" bool yolo_inference_get_benchmark_progress(
+    yolo_inference_t * inference, yolo_benchmark_progress_t * progress)
+{
+    if(inference == nullptr || progress == nullptr) return false;
+    std::lock_guard<std::mutex> guard(inference->mutex);
+    *progress = inference->progress;
+    return true;
+}
+
+extern "C" bool yolo_inference_take_benchmark_result(
+    yolo_inference_t * inference, yolo_benchmark_result_t * result)
+{
+    if(inference == nullptr || result == nullptr) return false;
+    std::lock_guard<std::mutex> guard(inference->mutex);
+    if(inference->state != YOLO_INFERENCE_BENCHMARK_READY) return false;
+    *result = inference->benchmark_completed;
+    inference->state = YOLO_INFERENCE_IDLE;
+    return true;
 }
 
 extern "C" yolo_inference_state_t yolo_inference_get_state(yolo_inference_t * inference)

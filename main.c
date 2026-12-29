@@ -137,6 +137,11 @@ int main(void)
     	printf("舵机初始化失败\n");
     }
 
+    /* pigpio installs its own handlers during gpioInitialise(). Restore the
+     * app handlers so Ctrl+C/SIGTERM can finalize an interrupted CSV job. */
+    signal(SIGINT, signal_handler);
+    signal(SIGTERM, signal_handler);
+
     ui_main();
 
     /*Handle LVGL tasks*/

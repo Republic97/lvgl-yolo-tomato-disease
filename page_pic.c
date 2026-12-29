@@ -15,6 +15,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #if 1
 
@@ -23,8 +24,13 @@ static uint16_t page_close(void);
 static void page_close_event_handler(lv_event_t * e);
 static void direction_button_event_handler(lv_event_t * e);
 static void inference_toggle_event_handler(lv_event_t * e);
+static void performance_button_event_handler(lv_event_t * e);
+static void create_result_panel(lv_obj_t * parent);
 static void update_result_labels(const yolo_inference_result_t * result);
+static void update_average_label(void);
 static void poll_inference_result(void);
+static void poll_benchmark_result(void);
+static bool freeze_snapshot(void);
 static void set_inference_busy(bool busy);
 static void init_visual_resources(void);
 static void camera_refresh_timer_cb(lv_timer_t * timer);
@@ -57,13 +63,15 @@ typedef enum {
     DISPLAY_MODE_PREVIEW,
     DISPLAY_MODE_FROZEN,
     DISPLAY_MODE_INFERENCING,
+    DISPLAY_MODE_BENCHMARKING,
     DISPLAY_MODE_INFERENCE_RESULT
 } display_mode_t;
 
-static lv_obj_t * g_result_summary_label;
-static lv_obj_t * g_inference_time_label;
-static lv_obj_t * g_average_time_label;
+static lv_obj_t * g_count_labels[YOLO_CLASS_COUNT];
+static lv_obj_t * g_detection_time_value;
+static lv_obj_t * g_average_time_value;
 static lv_obj_t * g_inference_button;
+static lv_obj_t * g_performance_button;
 static lv_obj_t * g_direction_buttons[4];
 static lv_obj_t * g_preview_cont;
 static lv_obj_t * g_preview_label;
@@ -73,9 +81,13 @@ static camera_preview_state_t g_camera_state = CAMERA_PREVIEW_STATE_IDLE;
 static lv_font_t * g_font_aw;
 static lv_font_t * g_font_cn;
 static lv_font_t * g_font_cn_small;
+static lv_font_t * g_font_cn_title;
 static lv_style_t g_back_style;
 static bool g_visual_resources_ready;
 static display_mode_t g_display_mode;
+static display_mode_t g_after_benchmark_mode;
+static bool g_average_available;
+static double g_average_inference_ms;
 static yolo_inference_t * g_inference;
 static uint8_t * g_snapshot_buffer;
 static uint8_t * g_result_buffer;
@@ -170,6 +182,7 @@ static uint16_t page_open(void)
     lv_label_set_text(g_preview_label, "正在连接摄像头...");
     lv_obj_align(g_preview_label, LV_ALIGN_CENTER, 0, -55);
     g_display_mode = DISPLAY_MODE_PREVIEW;
+    g_average_available = false;
     g_camera_state = CAMERA_PREVIEW_STATE_IDLE;
 
     /* 四个半透明方向按钮。 */
@@ -193,67 +206,19 @@ static uint16_t page_open(void)
     g_direction_buttons[2] = btn_right;
     g_direction_buttons[3] = btn_down;
 
-    /* 推理按钮上移，下面为后续性能测试预留入口。 */
+    /* 单次检测及性能测试共享后台线程，不接受并发任务。 */
     g_inference_button = create_overlay_button(g_preview_cont, "推理/恢复",
                                                 150, 50, LV_ALIGN_BOTTOM_RIGHT, -22, -84, g_font_cn);
     lv_obj_set_style_radius(g_inference_button, 14, 0);
     lv_obj_add_event_cb(g_inference_button, inference_toggle_event_handler, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t * performance_btn = create_overlay_button(g_preview_cont, "性能测试",
+    g_performance_button = create_overlay_button(g_preview_cont, "性能测试",
                                                         150, 50, LV_ALIGN_BOTTOM_RIGHT, -22, -22, g_font_cn);
-    lv_obj_set_style_radius(performance_btn, 14, 0);
-    /* 指标和测试流程尚未确定，本轮只提供明确的禁用占位入口。 */
-    lv_obj_add_state(performance_btn, LV_STATE_DISABLED);
-    lv_obj_set_style_opa(performance_btn, LV_OPA_60, LV_STATE_DISABLED);
+    lv_obj_set_style_radius(g_performance_button, 14, 0);
+    lv_obj_set_style_opa(g_performance_button, LV_OPA_60, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(g_performance_button, performance_button_event_handler, LV_EVENT_CLICKED, NULL);
 
-    /* 右侧推理结果区：显示各类别数量和单次推理耗时。 */
-    lv_obj_t * result_cont = lv_obj_create(content_cont);
-    lv_obj_set_size(result_cont, RESULT_PANEL_WIDTH, DISPLAY_PANEL_HEIGHT);
-    lv_obj_align(result_cont, LV_ALIGN_TOP_RIGHT, -12, 12);
-    lv_obj_set_style_pad_all(result_cont, 0, 0);
-    lv_obj_set_style_bg_color(result_cont, lv_color_hex(0x202830), 0);
-    lv_obj_set_style_bg_opa(result_cont, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(result_cont, lv_color_hex(0x6B7280), 0);
-    lv_obj_set_style_border_width(result_cont, 2, 0);
-    lv_obj_set_style_radius(result_cont, 12, 0);
-    lv_obj_set_style_shadow_width(result_cont, 0, 0);
-    lv_obj_remove_flag(result_cont, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t * result_title = lv_label_create(result_cont);
-    lv_obj_set_style_text_font(result_title, g_font_cn, 0);
-    lv_obj_set_style_text_color(result_title, lv_color_hex(0xF9FAFB), 0);
-    lv_label_set_text(result_title, "推理结果");
-    lv_obj_align(result_title, LV_ALIGN_TOP_MID, 0, 34);
-
-    g_result_summary_label = lv_label_create(result_cont);
-    lv_obj_set_width(g_result_summary_label, 200);
-    lv_obj_set_style_text_font(g_result_summary_label, g_font_cn, 0);
-    lv_obj_set_style_text_color(g_result_summary_label, lv_color_hex(0xD1D5DB), 0);
-    lv_obj_set_style_text_align(g_result_summary_label, LV_TEXT_ALIGN_LEFT, 0);
-    lv_obj_set_style_text_line_space(g_result_summary_label, 12, 0);
-
-    g_inference_time_label = lv_label_create(result_cont);
-    lv_obj_set_size(g_inference_time_label, 214, 30);
-    lv_label_set_long_mode(g_inference_time_label, LV_LABEL_LONG_CLIP);
-    lv_obj_set_style_text_font(g_inference_time_label, g_font_cn, 0);
-    lv_obj_set_style_text_color(g_inference_time_label, lv_color_hex(0xD1D5DB), 0);
-    lv_obj_align(g_inference_time_label, LV_ALIGN_TOP_LEFT, 16, 310);
-
-    g_average_time_label = lv_label_create(result_cont);
-    lv_obj_set_size(g_average_time_label, 214, 30);
-    lv_label_set_long_mode(g_average_time_label, LV_LABEL_LONG_CLIP);
-    lv_obj_set_style_text_font(g_average_time_label, g_font_cn_small, 0);
-    lv_obj_set_style_text_color(g_average_time_label, lv_color_hex(0xD1D5DB), 0);
-    lv_obj_align(g_average_time_label, LV_ALIGN_TOP_LEFT, 16, 350);
-    update_result_labels(NULL);
-
-    /* 按实际文字高度平分标题与单次耗时之间的剩余空间。 */
-    lv_obj_update_layout(result_cont);
-    const int32_t summary_top = lv_obj_get_y2(result_title);
-    const int32_t summary_bottom = lv_obj_get_y(g_inference_time_label);
-    const int32_t summary_height = lv_obj_get_height(g_result_summary_label);
-    const int32_t summary_gap = LV_MAX(0, (summary_bottom - summary_top - summary_height) / 2);
-    lv_obj_align(g_result_summary_label, LV_ALIGN_TOP_LEFT, 22, summary_top + summary_gap);
+    create_result_panel(content_cont);
 
     /* 独立底栏，返回按钮不占用上方内容区。 */
     lv_obj_t * bottom_bar = lv_obj_create(page_cont);
@@ -299,6 +264,7 @@ static uint16_t page_open(void)
     }
     if(g_inference == NULL) {
         lv_obj_add_state(g_inference_button, LV_STATE_DISABLED);
+        lv_obj_add_state(g_performance_button, LV_STATE_DISABLED);
         LV_LOG_ERROR("single inference unavailable: worker or frame buffer initialization failed");
     }
 
@@ -338,6 +304,9 @@ static void init_visual_resources(void)
     if(g_font_cn_small == NULL) {
         g_font_cn_small = g_font_cn;
     }
+    g_font_cn_title = lv_freetype_font_create("A:/home/wuyue/Desktop/lvgl_v9_demo/apple_black.ttf",
+        LV_FREETYPE_FONT_RENDER_MODE_BITMAP, 22, LV_FREETYPE_FONT_STYLE_BOLD);
+    if(g_font_cn_title == NULL) g_font_cn_title = g_font_cn;
 
     lv_style_init(&g_back_style);
     lv_style_set_text_font(&g_back_style, g_font_aw);
@@ -374,6 +343,70 @@ static lv_obj_t * create_overlay_button(lv_obj_t * parent,
     return btn;
 }
 
+static lv_obj_t * result_text(lv_obj_t * parent, const char * text, int width,
+                              int y, lv_align_t align, const lv_font_t * font)
+{
+    lv_obj_t * label = lv_label_create(parent);
+    lv_obj_set_size(label, width, 32);
+    lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_font(label, font, 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(0xE8EEF8), 0);
+    lv_obj_set_style_text_align(label,
+        align == LV_ALIGN_TOP_RIGHT ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_LEFT, 0);
+    lv_label_set_text(label, text);
+    lv_obj_align(label, align, align == LV_ALIGN_TOP_RIGHT ? -16 : 16, y);
+    return label;
+}
+
+static void result_separator(lv_obj_t * parent, int y)
+{
+    lv_obj_t * line = lv_obj_create(parent);
+    lv_obj_remove_style_all(line);
+    lv_obj_set_size(line, RESULT_PANEL_WIDTH - 32, 1);
+    lv_obj_set_style_bg_color(line, lv_color_hex(0x8394AB), 0);
+    lv_obj_set_style_bg_opa(line, LV_OPA_50, 0);
+    lv_obj_align(line, LV_ALIGN_TOP_LEFT, 16, y);
+}
+
+static void create_result_panel(lv_obj_t * parent)
+{
+    static const char * names[YOLO_CLASS_COUNT] = {
+        "早疫病", "健康", "晚疫病", "潜叶虫损伤", "叶霉病"
+    };
+    lv_obj_t * panel = lv_obj_create(parent);
+    lv_obj_set_size(panel, RESULT_PANEL_WIDTH, DISPLAY_PANEL_HEIGHT);
+    lv_obj_align(panel, LV_ALIGN_TOP_RIGHT, -12, 12);
+    lv_obj_set_style_pad_all(panel, 0, 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x1C304B), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(panel, 0, 0);
+    lv_obj_set_style_radius(panel, 14, 0);
+    lv_obj_set_style_shadow_width(panel, 0, 0);
+    lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_t * title = lv_label_create(panel);
+    lv_obj_set_style_text_font(title, g_font_cn_title, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(title, "检测结果");
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 16);
+    result_separator(panel, 64);
+
+    for(unsigned i = 0; i < YOLO_CLASS_COUNT; ++i) {
+        const int y = 82 + (int)i * 36;
+        result_text(panel, names[i], 140, y, LV_ALIGN_TOP_LEFT, g_font_cn);
+        g_count_labels[i] = result_text(panel, "0", 52, y, LV_ALIGN_TOP_RIGHT, g_font_cn);
+    }
+    result_separator(panel, 270);
+    result_text(panel, "检测耗时", 112, 292, LV_ALIGN_TOP_LEFT, g_font_cn_small);
+    g_detection_time_value = result_text(panel, "-- ms", 94, 292,
+                                          LV_ALIGN_TOP_RIGHT, g_font_cn_small);
+    result_text(panel, "平均推理耗时", 112, 342, LV_ALIGN_TOP_LEFT, g_font_cn_small);
+    g_average_time_value = result_text(panel, "-- ms", 94, 342,
+                                        LV_ALIGN_TOP_RIGHT, g_font_cn_small);
+    update_result_labels(NULL);
+    update_average_label();
+}
+
 static void camera_refresh_timer_cb(lv_timer_t * timer)
 {
     camera_preview_state_t state;
@@ -386,6 +419,10 @@ static void camera_refresh_timer_cb(lv_timer_t * timer)
 
     if(g_display_mode == DISPLAY_MODE_INFERENCING) {
         poll_inference_result();
+        return;
+    }
+    if(g_display_mode == DISPLAY_MODE_BENCHMARKING) {
+        poll_benchmark_result();
         return;
     }
     if(g_display_mode != DISPLAY_MODE_PREVIEW) {
@@ -508,7 +545,8 @@ static void direction_button_event_handler(lv_event_t * e)
     const servo_move_t * action = lv_event_get_user_data(e);
 
     if(action == NULL || g_servo_move_timer == NULL ||
-       g_display_mode == DISPLAY_MODE_INFERENCING) {
+       g_display_mode == DISPLAY_MODE_INFERENCING ||
+       g_display_mode == DISPLAY_MODE_BENCHMARKING) {
         return;
     }
 
@@ -525,24 +563,28 @@ static void direction_button_event_handler(lv_event_t * e)
 
 static void update_result_labels(const yolo_inference_result_t * result)
 {
-    char text[256];
-    const uint32_t empty_counts[YOLO_CLASS_COUNT] = {0};
-    const uint32_t * counts = result != NULL ? result->class_counts : empty_counts;
-
-    snprintf(text, sizeof(text),
-             "早疫病：%u\n健康：%u\n晚疫病：%u\n潜叶虫损伤：%u\n叶霉病：%u",
-             (unsigned)counts[0], (unsigned)counts[1], (unsigned)counts[2],
-             (unsigned)counts[3], (unsigned)counts[4]);
-    lv_label_set_text(g_result_summary_label, text);
-
+    char text[64];
+    for(unsigned i = 0; i < YOLO_CLASS_COUNT; ++i) {
+        snprintf(text, sizeof(text), "%u", result != NULL ? (unsigned)result->class_counts[i] : 0U);
+        lv_label_set_text(g_count_labels[i], text);
+    }
     if(result != NULL) {
-        snprintf(text, sizeof(text), "推理时间：%.1f ms", result->inference_ms);
-        lv_label_set_text(g_inference_time_label, text);
+        snprintf(text, sizeof(text), "%.1f ms", result->detection_ms);
+        lv_label_set_text(g_detection_time_value, text);
     }
     else {
-        lv_label_set_text(g_inference_time_label, "推理时间：-- ms");
+        lv_label_set_text(g_detection_time_value, "-- ms");
     }
-    lv_label_set_text(g_average_time_label, "平均推理时间：-- ms");
+}
+
+static void update_average_label(void)
+{
+    char text[64];
+    if(g_average_available) {
+        snprintf(text, sizeof(text), "%.1f ms", g_average_inference_ms);
+        lv_label_set_text(g_average_time_value, text);
+    }
+    else lv_label_set_text(g_average_time_value, "-- ms");
 }
 
 static void set_inference_busy(bool busy)
@@ -556,7 +598,14 @@ static void set_inference_busy(bool busy)
         if(busy) lv_obj_add_state(g_inference_button, LV_STATE_DISABLED);
         else lv_obj_remove_state(g_inference_button, LV_STATE_DISABLED);
         lv_label_set_text(lv_obj_get_child(g_inference_button, 0),
-                          busy ? "推理中..." : "推理/恢复");
+                          busy ? "处理中..." : "推理/恢复");
+    }
+    if(g_performance_button != NULL) {
+        if(busy) lv_obj_add_state(g_performance_button, LV_STATE_DISABLED);
+        else {
+            lv_obj_remove_state(g_performance_button, LV_STATE_DISABLED);
+            lv_label_set_text(lv_obj_get_child(g_performance_button, 0), "性能测试");
+        }
     }
     for(i = 0; i < 4; ++i) {
         if(g_direction_buttons[i] == NULL) continue;
@@ -579,7 +628,7 @@ static void poll_inference_result(void)
             lv_obj_add_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
             g_display_mode = DISPLAY_MODE_INFERENCE_RESULT;
             set_inference_busy(false);
-            LV_LOG_USER("single inference completed: %.1f ms", result.inference_ms);
+            LV_LOG_USER("single detection completed: %.1f ms", result.detection_ms);
             return;
         }
         LV_LOG_ERROR("cannot display inference result");
@@ -598,6 +647,90 @@ static void poll_inference_result(void)
     lv_label_set_text(g_preview_label, "推理失败\n请查看终端错误，点击恢复");
     lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
     set_inference_busy(false);
+}
+
+static bool freeze_snapshot(void)
+{
+    if(g_camera_preview == NULL || g_snapshot_buffer == NULL) return false;
+    if(g_display_mode == DISPLAY_MODE_PREVIEW) {
+        if(camera_preview_get_state(g_camera_preview) != CAMERA_PREVIEW_STATE_STREAMING) return false;
+        camera_preview_stop(g_camera_preview);
+        camera_preview_refresh(g_camera_preview);
+        g_display_mode = DISPLAY_MODE_FROZEN;
+    }
+    return camera_preview_copy_yuv420(g_camera_preview, g_snapshot_buffer, SNAPSHOT_BUFFER_SIZE);
+}
+
+static void poll_benchmark_result(void)
+{
+    const yolo_inference_state_t state = yolo_inference_get_state(g_inference);
+    if(state == YOLO_INFERENCE_BENCHMARK_READY) {
+        yolo_benchmark_result_t result;
+        if(!yolo_inference_take_benchmark_result(g_inference, &result)) return;
+        g_average_inference_ms = result.mean_inference_ms;
+        g_average_available = true;
+        update_average_label();
+        LV_LOG_USER("benchmark completed; CSV: %s", result.csv_path);
+        lv_obj_add_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
+        g_display_mode = g_after_benchmark_mode;
+        set_inference_busy(false);
+    }
+    else if(state == YOLO_INFERENCE_ERROR) {
+        char error[256];
+        yolo_inference_get_error(g_inference, error, sizeof(error));
+        LV_LOG_ERROR("performance test: %s", error);
+        lv_label_set_text(g_preview_label, "性能测试失败\n请查看终端错误，点击恢复");
+        lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
+        g_display_mode = g_after_benchmark_mode;
+        set_inference_busy(false);
+    }
+    else {
+        yolo_benchmark_progress_t progress;
+        char text[64];
+        if(!yolo_inference_get_benchmark_progress(g_inference, &progress)) return;
+        if(progress.phase == YOLO_BENCHMARK_WARMUP) {
+            snprintf(text, sizeof(text), "预热 %u/%u", (unsigned)progress.completed, (unsigned)progress.total);
+        }
+        else if(progress.phase == YOLO_BENCHMARK_MEASURING) {
+            snprintf(text, sizeof(text), "测试 %u/%u", (unsigned)progress.completed, (unsigned)progress.total);
+        }
+        else snprintf(text, sizeof(text), "%s",
+                      progress.phase == YOLO_BENCHMARK_LOADING ? "加载模型" : "保存 CSV");
+        lv_obj_t * label = lv_obj_get_child(g_performance_button, 0);
+        if(strcmp(lv_label_get_text(label), text) != 0) lv_label_set_text(label, text);
+    }
+}
+
+static void performance_button_event_handler(lv_event_t * e)
+{
+    LV_UNUSED(e);
+    if(g_inference == NULL || g_display_mode == DISPLAY_MODE_INFERENCING ||
+       g_display_mode == DISPLAY_MODE_BENCHMARKING) return;
+    if(g_display_mode == DISPLAY_MODE_PREVIEW &&
+       camera_preview_get_state(g_camera_preview) != CAMERA_PREVIEW_STATE_STREAMING) {
+        LV_LOG_WARN("camera preview is not ready for a performance test");
+        return;
+    }
+    g_after_benchmark_mode = g_display_mode == DISPLAY_MODE_INFERENCE_RESULT
+                                ? DISPLAY_MODE_INFERENCE_RESULT : DISPLAY_MODE_FROZEN;
+    set_inference_busy(true);
+    if(!freeze_snapshot() ||
+       !yolo_inference_submit_benchmark_yuv420(g_inference, g_snapshot_buffer,
+           CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT, SNAPSHOT_BUFFER_SIZE,
+           getenv("YOLO_REPORT_DIR"))) {
+        char error[256];
+        yolo_inference_get_error(g_inference, error, sizeof(error));
+        LV_LOG_ERROR("cannot start performance test: %s", error);
+        lv_label_set_text(g_preview_label, "无法启动性能测试\n请查看终端错误");
+        lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
+        set_inference_busy(false);
+        return;
+    }
+    g_average_available = false;
+    update_average_label();
+    g_display_mode = DISPLAY_MODE_BENCHMARKING;
+    lv_label_set_text(g_preview_label, "性能测试中...");
+    lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void inference_toggle_event_handler(lv_event_t * e)
@@ -621,13 +754,9 @@ static void inference_toggle_event_handler(lv_event_t * e)
         /* The raw snapshot and the frozen preview belong to the same complete
          * captured frame. Inference never reads the smaller RGB565 preview. */
         set_inference_busy(true);
-        camera_preview_stop(g_camera_preview);
-        camera_preview_refresh(g_camera_preview);
-        g_display_mode = DISPLAY_MODE_FROZEN;
         update_result_labels(NULL);
 
-        if(!camera_preview_copy_yuv420(g_camera_preview,
-                                       g_snapshot_buffer, SNAPSHOT_BUFFER_SIZE) ||
+        if(!freeze_snapshot() ||
            !yolo_inference_submit_yuv420(g_inference, g_snapshot_buffer,
                                          CAMERA_CAPTURE_WIDTH, CAMERA_CAPTURE_HEIGHT,
                                          SNAPSHOT_BUFFER_SIZE)) {
@@ -641,7 +770,7 @@ static void inference_toggle_event_handler(lv_event_t * e)
         }
 
         g_display_mode = DISPLAY_MODE_INFERENCING;
-        lv_label_set_text(g_inference_time_label, "推理时间：计算中");
+        lv_label_set_text(g_detection_time_value, "计算中");
         lv_label_set_text(g_preview_label, "正在推理...");
         lv_obj_remove_flag(g_preview_label, LV_OBJ_FLAG_HIDDEN);
         /* Keep this LVGL timer running: it now polls the background worker. */
@@ -700,10 +829,12 @@ void page_pic_shutdown(void)
    free(g_result_buffer);
    g_snapshot_buffer = NULL;
    g_result_buffer = NULL;
-   g_result_summary_label = NULL;
-   g_inference_time_label = NULL;
-   g_average_time_label = NULL;
+   for(i = 0; i < YOLO_CLASS_COUNT; ++i) g_count_labels[i] = NULL;
+   g_detection_time_value = NULL;
+   g_average_time_value = NULL;
+   g_average_available = false;
    g_inference_button = NULL;
+   g_performance_button = NULL;
    for(i = 0; i < 4; ++i) g_direction_buttons[i] = NULL;
    g_preview_cont = NULL;
    g_preview_label = NULL;

@@ -30,3 +30,6 @@ __pycache__/
 *.pt
 *.onnx
 *_ncnn_model/
+
+# 树莓派性能测试数据（每次测试独立 CSV）
+/reports/performance/
