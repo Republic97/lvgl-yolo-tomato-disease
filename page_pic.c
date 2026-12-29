@@ -377,7 +377,7 @@ static void create_result_panel(lv_obj_t * parent)
     lv_obj_set_size(panel, RESULT_PANEL_WIDTH, DISPLAY_PANEL_HEIGHT);
     lv_obj_align(panel, LV_ALIGN_TOP_RIGHT, -12, 12);
     lv_obj_set_style_pad_all(panel, 0, 0);
-    lv_obj_set_style_bg_color(panel, lv_color_hex(0x1C304B), 0);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x202830), 0);
     lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(panel, 0, 0);
     lv_obj_set_style_radius(panel, 14, 0);
